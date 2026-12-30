@@ -196,6 +196,16 @@ jobs:
           tar -C "$SRC" --exclude='.git' --exclude='.git/*' -cf - . | tar -C "$SOURCE_DIR" -xf -
           find "$SOURCE_DIR" -name .git -prune -exec rm -rf {} +
 
+          if [ "$VERSION" = "9.4" ]; then
+            for header in QFileInfo QMenu QIcon; do
+              while IFS= read -r -d '' file; do
+                if ! grep -q "#include <${header}>" "$file"; then
+                  sed -i "1i #include <${header}>" "$file"
+                fi
+              done < <(grep -rlZ --include='*.cpp' --include='*.h' "$header" "$SOURCE_DIR/launcher" || true)
+            done
+          fi
+
           tar -C "$STAGE" -czf "$WORK/prismlauncher-cracked-$VERSION.tar.gz" "prismlauncher-cracked-$VERSION"
           SHA256="$(sha256sum "$WORK/prismlauncher-cracked-$VERSION.tar.gz" | awk '{print $1}')"
 
@@ -216,10 +226,6 @@ jobs:
           sha256sums=('$SHA256')
 
           build() {
-            local extra_cmake_args=()
-            if [ "\$pkgver" = "9.4" ]; then
-              extra_cmake_args+=("-DCMAKE_CXX_FLAGS=\$CXXFLAGS -include QFileInfo -include QMenu -include QIcon")
-            fi
             cmake -S "\$srcdir/prismlauncher-cracked-$VERSION" -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -227,8 +233,7 @@ jobs:
               -DLauncher_BUILD_PLATFORM=archlinux \
               -DBUILD_TESTING=OFF \
               -DJava_JAVA_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/java \
-              -DJava_JAVAC_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/javac \
-              "\${extra_cmake_args[@]}"
+              -DJava_JAVAC_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/javac
             cmake --build build --parallel "\$(nproc)"
           }
 
