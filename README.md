@@ -10,7 +10,19 @@ Fork of [Prism Launcher](https://github.com/PrismLauncher/PrismLauncher) enablin
 
 ## Download
 
-Get the latest release from the [**Releases Page**](https://github.com/Diegiwg/PrismLauncher-Cracked/releases).
+Get the releases from the [**Releases Page**](https://github.com/Minercaft-Awesome/PrismLauncher-Cracked-archlinux-compiled/releases).
+
+Arch Linux packages (`.pkg.tar.zst`) are built automatically by GitHub Actions for versions `9.4`, `11.0.3`, `11.1.1`, and `12.0.0`. To install a downloaded package:
+
+```bash
+sudo pacman -U prismlauncher-cracked-<version>-1-x86_64.pkg.tar.zst
+```
+
+Verify the download first if you also downloaded its `.sha256` file:
+
+```bash
+sha256sum -c prismlauncher-cracked-<version>-1-x86_64.pkg.tar.zst.sha256
+```
 
 > [!WARNING]
 > DO NOT use official Microsoft/Mojang accounts with this launcher. This bypasses authentication and is intended for offline play only. Using with official servers may violate Minecraft's Terms of Service.

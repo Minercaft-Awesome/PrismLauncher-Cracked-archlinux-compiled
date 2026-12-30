@@ -1,114 +1,256 @@
 name: Build Arch Package
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or commit SHA to build
+        required: true
+        type: string
+      version:
+        description: Package version (for example 9.4 or 12.0.0)
+        required: true
+        type: string
+    outputs:
+      version:
+        description: Built package version
+        value: ${{ jobs.build.outputs.version }}
+      package:
+        description: Built package filename
+        value: ${{ jobs.build.outputs.package }}
+      artifact:
+        description: Uploaded artifact name
+        value: ${{ jobs.build.outputs.artifact }}
+      commit:
+        description: Built source commit SHA
+        value: ${{ jobs.build.outputs.commit }}
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref or commit SHA to build (defaults to workflow commit)
+        required: false
+        type: string
+        default: ""
+      version:
+        description: Package version (defaults to version in CMakeLists.txt)
+        required: false
+        type: string
+        default: ""
   push:
+    branches:
+      - main
     paths:
-      - '.github/workflows/build-arch.yml'
+      - ".github/workflows/build-arch.yml"
+
+permissions: {}
 
 jobs:
-  build-arch:
+  build:
+    name: Build Arch package
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container:
       image: archlinux:base-devel
       options: --user root
-
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      package: ${{ steps.meta.outputs.package }}
+      artifact: ${{ steps.meta.outputs.artifact }}
+      commit: ${{ steps.meta.outputs.commit }}
     steps:
-      - name: Initialize Pacman & Install All Dependencies
+      - name: Install Arch build dependencies
+        shell: bash
         run: |
+          set -euo pipefail
           pacman-key --init
           pacman-key --populate archlinux
-
-          for i in $(seq 1 10); do
-            echo "Attempt $i/10: Installing PrismLauncher Arch dependencies..."
-            pacman -Syu --noconfirm --needed \
-              git \
-              cmake \
-              ninja \
-              extra-cmake-modules \
-              qt6-base \
-              qt6-5compat \
-              qt6-networkauth \
-              qt6-svg \
-              qt6-imageformats \
-              quazip-qt6 \
-              cmark \
-              tomlplusplus \
-              zlib \
-              libarchive \
-              qrencode \
-              gamemode \
-              vulkan-headers \
-              scdoc \
-              hicolor-icon-theme \
-              mesa \
-              libglvnd \
-              jdk17-openjdk && break
-            echo "Pacman failed on attempt $i, retrying in 5s..."
+          packages=(
+            git
+            cmake
+            ninja
+            pkgconf
+            extra-cmake-modules
+            qt6-base
+            qt6-5compat
+            qt6-networkauth
+            qt6-svg
+            qt6-imageformats
+            quazip-qt6
+            cmark
+            tomlplusplus
+            zlib
+            libarchive
+            qrencode
+            gamemode
+            vulkan-headers
+            scdoc
+            hicolor-icon-theme
+            mesa
+            libglvnd
+            jdk17-openjdk
+          )
+          for attempt in $(seq 1 5); do
+            echo "Installing dependencies (attempt ${attempt}/5)..."
+            if pacman -Syu --noconfirm --needed "${packages[@]}"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "Failed to install Arch dependencies" >&2
+              exit 1
+            fi
             sleep 5
           done
-
           archlinux-java set java-17-openjdk || true
+          java -version
+          javac -version
 
-      - name: Checkout Forked Repository
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
-          submodules: false
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
+          submodules: false
 
-      - name: Fetch Git Submodules Safely
+      - name: Initialize required submodules
+        shell: bash
         run: |
-          git config --global --add safe.directory '*'
-          for i in $(seq 1 10); do
-            echo "Attempt $i/10: Fetching git submodules..."
-            git submodule update --init --recursive && break
-            echo "Submodule fetch failed, retrying in 5s..."
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [ ! -f .gitmodules ]; then
+            echo "No .gitmodules found; skipping submodules"
+            exit 0
+          fi
+          mapfile -t submodules < <(
+            git config -f .gitmodules --get-regexp '^submodule\..*\.path$' \
+              | awk '{print $2}' \
+              | grep -Ev '^(flatpak/|cmake/vcpkg$)' || true
+          )
+          if [ "${#submodules[@]}" -eq 0 ]; then
+            echo "No build submodules found"
+            exit 0
+          fi
+          printf 'Initializing submodules:\n'
+          printf '  %s\n' "${submodules[@]}"
+          for attempt in $(seq 1 5); do
+            echo "Fetching submodules (attempt ${attempt}/5)..."
+            if git submodule update --init --recursive -- "${submodules[@]}"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "Failed to initialize submodules" >&2
+              exit 1
+            fi
             sleep 5
           done
 
-      - name: Configure & Compile with Ninja
+      - name: Determine package metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version || '' }}
         run: |
-          useradd -m builder || true
-          chown -R builder:builder .
+          set -euo pipefail
+          version="${INPUT_VERSION}"
+          if [ -z "$version" ]; then
+            version="$(sed -nE 's/^[[:space:]]*set\(Launcher_VERSION_(MAJOR|MINOR|PATCH)[[:space:]]+([0-9]+)\).*/\2/p' CMakeLists.txt | head -n 3 | paste -sd.)"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "Invalid package version: $version" >&2
+            exit 1
+          fi
+          commit="$(git rev-parse HEAD)"
+          package="prismlauncher-cracked-${version}-1-x86_64.pkg.tar.zst"
+          artifact="prismlauncher-cracked-${version}-arch"
+          {
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "package=$package"
+            echo "artifact=$artifact"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building version $version from $commit"
 
-          su builder -c '
-            set -e
-            git config --global --add safe.directory "*"
-            export JAVA_HOME=/usr/lib/jvm/java-17-openjdk
-            export PATH="$JAVA_HOME/bin:$PATH"
+      - name: Build package with makepkg
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          REF: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          id builder >/dev/null 2>&1 || useradd -m builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          cat > /tmp/build-arch-package.sh <<'SCRIPT'
+          #!/bin/bash
+          set -euo pipefail
 
-            mkdir -p build && cd build
+          SRC="${GITHUB_WORKSPACE:?}"
+          VERSION="${VERSION:?}"
+          REF="${REF:?}"
+          WORK="$HOME/pkgbuild"
+          STAGE="$HOME/stage"
+          SOURCE_DIR="$STAGE/prismlauncher-cracked-$VERSION"
 
-            if ! cmake .. -G Ninja \
+          rm -rf "$WORK" "$STAGE"
+          mkdir -p "$WORK" "$SOURCE_DIR"
+
+          tar -C "$SRC" --exclude='.git' --exclude='.git/*' -cf - . | tar -C "$SOURCE_DIR" -xf -
+          find "$SOURCE_DIR" -name .git -prune -exec rm -rf {} +
+
+          tar -C "$STAGE" -czf "$WORK/prismlauncher-cracked-$VERSION.tar.gz" "prismlauncher-cracked-$VERSION"
+          SHA256="$(sha256sum "$WORK/prismlauncher-cracked-$VERSION.tar.gz" | awk '{print $1}')"
+
+          cat > "$WORK/PKGBUILD" <<EOF
+          pkgname=prismlauncher-cracked
+          pkgver=$VERSION
+          pkgrel=1
+          pkgdesc="Minecraft launcher with offline account support (PrismLauncher-Cracked fork)"
+          arch=('x86_64')
+          url="https://github.com/Minercaft-Awesome/PrismLauncher-Cracked-archlinux-compiled"
+          license=('GPL-3.0-only')
+          depends=('glibc' 'libarchive' 'libgl' 'pciutils' 'qrencode' 'qt6-base' 'qt6-5compat' 'qt6-imageformats' 'qt6-networkauth' 'qt6-svg' 'quazip-qt6' 'zlib' 'hicolor-icon-theme' 'tomlplusplus' 'cmark' 'gamemode' 'libstdc++' 'libgcc')
+          makedepends=('cmake' 'ninja' 'extra-cmake-modules' 'pkgconf' 'git' 'jdk17-openjdk' 'scdoc' 'vulkan-headers' 'mesa' 'libglvnd')
+          provides=('prismlauncher')
+          conflicts=('prismlauncher')
+          options=('!lto' '!debug')
+          source=("prismlauncher-cracked-$VERSION.tar.gz")
+          sha256sums=('$SHA256')
+
+          build() {
+            cmake -S "\$srcdir/prismlauncher-cracked-$VERSION" -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr \
-              -DLauncher_BUILD_PLATFORM=archlinux \
               -DLauncher_QT_VERSION_MAJOR=6 \
+              -DLauncher_BUILD_PLATFORM=archlinux \
+              -DBUILD_TESTING=OFF \
               -DJava_JAVA_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/java \
-              -DJava_JAVAC_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/javac; then
-              echo "Ninja configure failed, falling back to Unix Makefiles..."
-              rm -rf *
-              cmake .. \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_INSTALL_PREFIX=/usr \
-                -DLauncher_BUILD_PLATFORM=archlinux \
-                -DLauncher_QT_VERSION_MAJOR=6 \
-                -DJava_JAVA_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/java \
-                -DJava_JAVAC_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/javac
-            fi
+              -DJava_JAVAC_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/javac
+            cmake --build build --parallel "\$(nproc)"
+          }
 
-            cmake --build . -j$(nproc) || cmake --build . -j2 || cmake --build . -j1
-          '
+          package() {
+            DESTDIR="\$pkgdir" cmake --install build
+          }
+          EOF
 
-      - name: Package Compiled Binaries
-        run: |
-          DESTDIR="$PWD/pkg" cmake --install build
-          tar -cJf prismlauncher-cracked-arch.tar.xz -C pkg .
-          ls -lh prismlauncher-cracked-arch.tar.xz
+          cd "$WORK"
+          makepkg --noconfirm --nodeps --cleanbuild --force
 
-      - name: Upload Compiled Archive
+          PKG="prismlauncher-cracked-$VERSION-1-x86_64.pkg.tar.zst"
+          test -f "$WORK/$PKG"
+          (cd "$WORK" && sha256sum "$PKG" > "$PKG.sha256")
+
+          rm -rf "$SRC/dist"
+          mkdir -p "$SRC/dist"
+          cp "$WORK/$PKG" "$WORK/$PKG.sha256" "$SRC/dist/"
+          ls -lh "$SRC/dist"
+          SCRIPT
+          chmod +x /tmp/build-arch-package.sh
+          su builder -c "VERSION='${VERSION}' REF='${REF}' GITHUB_WORKSPACE='${GITHUB_WORKSPACE}' HOME='/home/builder' bash /tmp/build-arch-package.sh"
+
+      - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: prismlauncher-cracked-arch
-          path: prismlauncher-cracked-arch.tar.xz
+          name: ${{ steps.meta.outputs.artifact }}
+          path: ${{ github.workspace }}/dist/*
+          if-no-files-found: error
           retention-days: 30

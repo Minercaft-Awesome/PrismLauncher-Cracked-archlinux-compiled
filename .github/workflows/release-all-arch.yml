@@ -1,0 +1,176 @@
+name: Build and Publish Arch Linux Releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: Comma-separated versions to build and publish (oldest to newest catalog order)
+        required: false
+        type: string
+        default: "9.4,11.0.3,11.1.1,12.0.0"
+      publish:
+        description: Publish or update GitHub Releases after all builds succeed
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Prepare build matrix
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      versions: ${{ steps.matrix.outputs.versions }}
+    steps:
+      - name: Build ordered version matrix
+        id: matrix
+        shell: bash
+        env:
+          REQUESTED_VERSIONS: ${{ inputs.versions }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          catalog = [
+              {
+                  "version": "9.4",
+                  "ref": "8b81aac45d1537d9b0b4b6faa87c870fd6af0cdf",
+                  "title": "Prism Launcher 9.4 (Arch Linux package)",
+              },
+              {
+                  "version": "11.0.3",
+                  "ref": "21921f3b8cda0fd9e6fb5f6dbd908527bbb21f1f",
+                  "title": "Prism Launcher 11.0.3 (Arch Linux package)",
+              },
+              {
+                  "version": "11.1.1",
+                  "ref": "4916ceeb72022b275c9bae8b94518e7c2236027a",
+                  "title": "Prism Launcher 11.1.1 (Arch Linux package)",
+              },
+              {
+                  "version": "12.0.0",
+                  "ref": "3a4fc0127088d3f1cc1064a8f66ea547953f883e",
+                  "title": "Prism Launcher 12.0.0 (Arch Linux package)",
+              },
+          ]
+
+          requested = [
+              value.strip()
+              for value in os.environ.get("REQUESTED_VERSIONS", "").split(",")
+              if value.strip()
+          ]
+          if not requested:
+              raise SystemExit("No versions requested")
+
+          known = {item["version"] for item in catalog}
+          unknown = [value for value in requested if value not in known]
+          if unknown:
+              raise SystemExit(f"Unknown version(s): {', '.join(unknown)}")
+
+          selected = [item for item in catalog if item["version"] in requested]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write("matrix=" + json.dumps({"include": selected}) + "\n")
+              handle.write("versions=" + json.dumps(selected) + "\n")
+          PY
+
+  build:
+    name: Build ${{ matrix.version }}
+    needs: prepare
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    uses: ./.github/workflows/build-arch.yml
+    with:
+      ref: ${{ matrix.ref }}
+      version: ${{ matrix.version }}
+
+  publish:
+    name: Publish Arch releases
+    needs:
+      - prepare
+      - build
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: prismlauncher-cracked-*-arch
+          path: dist
+          merge-multiple: true
+
+      - name: Publish releases oldest to newest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSIONS_JSON: ${{ needs.prepare.outputs.versions }}
+        run: |
+          set -euo pipefail
+          while IFS=$'\t' read -r version ref title; do
+            pkg_name="prismlauncher-cracked-${version}-1-x86_64.pkg.tar.zst"
+            pkg="dist/${pkg_name}"
+            sha_file="${pkg}.sha256"
+            if [[ ! -f "$pkg" || ! -f "$sha_file" ]]; then
+              echo "Missing build artifacts for version ${version}" >&2
+              ls -la dist >&2 || true
+              exit 1
+            fi
+            sha_value="$(awk '{print $1}' "$sha_file")"
+            notes="$(mktemp)"
+            cat > "$notes" <<'EOF'
+          ## Prism Launcher (Cracked) @VERSION@ — Arch Linux x86_64
+
+          Automatically built on GitHub Actions with `makepkg` inside an Arch Linux container.
+
+          ### Install
+
+          ```bash
+          sudo pacman -U prismlauncher-cracked-@VERSION@-1-x86_64.pkg.tar.zst
+          ```
+
+          ### Verify checksum
+
+          ```bash
+          sha256sum -c prismlauncher-cracked-@VERSION@-1-x86_64.pkg.tar.zst.sha256
+          ```
+
+          ### Package details
+
+          - Version: `@VERSION@`
+          - Source commit: [`@COMMIT@`](https://github.com/@REPO@/commit/@COMMIT@)
+          - Package file: `prismlauncher-cracked-@VERSION@-1-x86_64.pkg.tar.zst`
+          - SHA-256: `@SHA@`
+          - Replaces/conflicts with: `prismlauncher`
+
+          The package is built from the PrismLauncher-Cracked fork and is intended for offline accounts.
+          EOF
+            sed -i \
+              -e "s|@VERSION@|${version}|g" \
+              -e "s|@COMMIT@|${ref}|g" \
+              -e "s|@REPO@|${GH_REPO}|g" \
+              -e "s|@SHA@|${sha_value}|g" \
+              "$notes"
+
+            if gh release view "$version" >/dev/null 2>&1; then
+              gh release edit "$version" --title "$title" --notes-file "$notes" --draft=false --prerelease=false
+              gh release upload "$version" "$pkg" "$sha_file" --clobber
+            else
+              if gh api "repos/${GH_REPO}/git/ref/tags/${version}" >/dev/null 2>&1; then
+                gh release create "$version" "$pkg" "$sha_file" --title "$title" --notes-file "$notes"
+              else
+                gh release create "$version" "$pkg" "$sha_file" --target "$ref" --title "$title" --notes-file "$notes"
+              fi
+            fi
+            rm -f "$notes"
+            echo "Published ${version}"
+          done < <(jq -r '.[] | [.version, .ref, .title] | @tsv' <<< "$VERSIONS_JSON")
