@@ -216,6 +216,10 @@ jobs:
           sha256sums=('$SHA256')
 
           build() {
+            local extra_cmake_args=()
+            if [ "\$pkgver" = "9.4" ]; then
+              extra_cmake_args+=("-DCMAKE_CXX_FLAGS=\$CXXFLAGS -include QFileInfo -include QMenu -include QIcon")
+            fi
             cmake -S "\$srcdir/prismlauncher-cracked-$VERSION" -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -223,7 +227,8 @@ jobs:
               -DLauncher_BUILD_PLATFORM=archlinux \
               -DBUILD_TESTING=OFF \
               -DJava_JAVA_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/java \
-              -DJava_JAVAC_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/javac
+              -DJava_JAVAC_EXECUTABLE=/usr/lib/jvm/java-17-openjdk/bin/javac \
+              "\${extra_cmake_args[@]}"
             cmake --build build --parallel "\$(nproc)"
           }
 
